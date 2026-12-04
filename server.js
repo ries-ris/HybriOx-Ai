@@ -12,7 +12,7 @@ import express from 'express';
 import cors from 'cors';
 import axios from 'axios';
 import http from 'http';
-import { WebSocketServer } from 'ws';
+import { WebSocket, WebSocketServer } from 'ws';
 import admin from 'firebase-admin';
 
 // Inisialisasi Firebase Admin untuk Backend
@@ -673,6 +673,29 @@ function routeSignalThroughTierPipeline(signalData, clientTier) {
     return null;
 }
 
+// FUNGSI BROADCAST SINYAL WEBSOCKET YANG AMAN
+function broadcastSignalToClients(signalResult) {
+    if (!signalResult || signalResult.status !== 'TRIGGERED') return;
+
+    wss.clients.forEach((client) => {
+        try {
+            if (client && client.readyState === WebSocket.OPEN) {
+                const userTier = client.tier || 'free';
+                const routedSignal = routeSignalThroughTierPipeline(signalResult, userTier);
+
+                if (routedSignal && routedSignal.allowed) {
+                    client.send(JSON.stringify({
+                        type: 'DECENTRALIZED_SIGNAL_BROADCAST',
+                        signal: routedSignal
+                    }));
+                }
+            }
+        } catch (err) {
+            console.error('[WebSocket Broadcast Error]:', err.message);
+        }
+    });
+}
+
 // WEBSOCKET SERVER DENGAN HEARTBEAT
 wss.on('connection', (ws) => {
     ws.tier = 'free';
@@ -694,20 +717,26 @@ wss.on('connection', (ws) => {
                 let signal = await runInstitutionalEnginePipeline("XAUUSD", "15");
                 if (signal && signal.status === 'TRIGGERED') {
                     let routedSignal = routeSignalThroughTierPipeline(signal, ws.tier);
-                    if (routedSignal && routedSignal.allowed) {
+                    if (routedSignal && routedSignal.allowed && ws.readyState === WebSocket.OPEN) {
                         ws.send(JSON.stringify({ type: 'DECENTRALIZED_SIGNAL_BROADCAST', signal: routedSignal }));
                     }
                 }
             } 
             else if (parsed.action === 'EMERGENCY_STOP' || parsed.type === 'EMERGENCY_STOP') {
                 BackendState.isRunning = false;
-                ws.send(JSON.stringify({ type: 'SYSTEM_STATUS', message: 'Emergency Stop aktif.' }));
+                if (ws.readyState === WebSocket.OPEN) {
+                    ws.send(JSON.stringify({ type: 'SYSTEM_STATUS', message: 'Emergency Stop aktif.' }));
+                }
             } 
             else {
-                ws.send(JSON.stringify({ status: 'ack', payload: parsed }));
+                if (ws.readyState === WebSocket.OPEN) {
+                    ws.send(JSON.stringify({ status: 'ack', payload: parsed }));
+                }
             }
         } catch (e) {
-            ws.send(JSON.stringify({ error: 'Format tidak valid.' }));
+            if (ws.readyState === WebSocket.OPEN) {
+                ws.send(JSON.stringify({ error: 'Format tidak valid.' }));
+            }
         }
     });
 });
@@ -763,19 +792,7 @@ setInterval(async () => {
         let signalResult = await runInstitutionalEnginePipeline(targetSymbol, "15");
 
         if (signalResult && signalResult.status === 'TRIGGERED') {
-            wss.clients.forEach(client => {
-                if (client.readyState === WebSocket.OPEN) {
-                    let userTier = client.tier || 'free';
-                    let routedSignal = routeSignalThroughTierPipeline(signalResult, userTier);
-
-                    if (routedSignal && routedSignal.allowed) {
-                        client.send(JSON.stringify({
-                            type: 'DECENTRALIZED_SIGNAL_BROADCAST',
-                            signal: routedSignal
-                        }));
-                    }
-                }
-            });
+            broadcastSignalToClients(signalResult);
         }
     } catch (error) {
         console.error('[Autonomous Worker Error]:', error.message);
