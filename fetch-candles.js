@@ -2,7 +2,7 @@
  * HybriOx-AI - Professional Data Ingestion Pipeline
  * Script: fetch-candles.js
  * Description: Rolling queue data fetcher with multi-provider fallback (Estafet System)
- * Updated: Flipped and restricted to TARGET_PAIRS: XAUUSD, GBPJPY, EURUSD
+ * Updated: Dedicated exclusively to XAUUSD (Gold) with safe fallback to preserve existing Firestore candles on failure
  */
 
 import admin from 'firebase-admin';
@@ -23,8 +23,8 @@ if (!admin.apps.length) {
 
 const db = admin.firestore();
 
-// 2. Konfigurasi Utama (Disesuaikan hanya untuk 3 pair pilihan utama)
-const TARGET_PAIRS = ['XAUUSD', 'GBPJPY', 'EURUSD'];
+// 2. Konfigurasi Utama (Dikhususkan hanya untuk XAUUSD / Gold)
+const TARGET_PAIRS = ['XAUUSD'];
 const CANDLE_COUNT = 400;
 const TIMEFRAME = '30min';
 
@@ -36,15 +36,10 @@ const PROVIDERS = [
 ];
 
 /**
- * Fungsi Fetcher untuk Twelve Data (Mendukung XAUUSD & Forex secara native)
+ * Fungsi Fetcher untuk Twelve Data (Khusus XAU/USD)
  */
 async function fetchFromTwelveData(symbol, apiKey) {
-  let t12Symbol = symbol;
-  if (symbol === 'XAUUSD') t12Symbol = 'XAU/USD';
-  else if (symbol === 'XAGUSD') t12Symbol = 'XAG/USD';
-  else if (symbol.length === 6 && !symbol.includes('/')) {
-    t12Symbol = `${symbol.slice(0, 3)}/${symbol.slice(3, 6)}`;
-  }
+  const t12Symbol = 'XAU/USD';
 
   const url = `https://api.twelvedata.com/time_series?symbol=${t12Symbol}&interval=${TIMEFRAME}&outputsize=${CANDLE_COUNT}&apikey=${apiKey}`;
   const response = await fetch(url);
@@ -65,22 +60,11 @@ async function fetchFromTwelveData(symbol, apiKey) {
 }
 
 /**
- * Fungsi Fetcher untuk Alpha Vantage (Menggunakan endpoint FX_INTRADAY khusus Forex & Gold)
+ * Fungsi Fetcher untuk Alpha Vantage (Khusus Gold XAU/USD)
  */
 async function fetchFromAlphaVantage(symbol, apiKey) {
-  let fromSymbol = 'EUR';
-  let toSymbol = 'USD';
-
-  if (symbol === 'XAUUSD') {
-    fromSymbol = 'XAU';
-    toSymbol = 'USD';
-  } else if (symbol === 'XAGUSD') {
-    fromSymbol = 'XAG';
-    toSymbol = 'USD';
-  } else if (symbol.length === 6) {
-    fromSymbol = symbol.slice(0, 3);
-    toSymbol = symbol.slice(3, 6);
-  }
+  const fromSymbol = 'XAU';
+  const toSymbol = 'USD';
 
   const url = `https://www.alphavantage.co/query?function=FX_INTRADAY&from_symbol=${fromSymbol}&to_symbol=${toSymbol}&interval=30min&outputsize=full&apikey=${apiKey}`;
   
@@ -105,15 +89,10 @@ async function fetchFromAlphaVantage(symbol, apiKey) {
 }
 
 /**
- * Fungsi Fetcher untuk Finnhub (Menggunakan endpoint forex/candle untuk XAUUSD & Forex, bukan crypto)
+ * Fungsi Fetcher untuk Finnhub (Khusus OANDA:XAU_USD)
  */
 async function fetchFromFinnhub(symbol, apiKey) {
-  let fhSymbol = 'EUR_USD';
-  if (symbol === 'XAUUSD') fhSymbol = 'XAU_USD';
-  else if (symbol === 'XAGUSD') fhSymbol = 'XAG_USD';
-  else if (symbol.length === 6) {
-    fhSymbol = `${symbol.slice(0, 3)}_${symbol.slice(3, 6)}`;
-  }
+  const fhSymbol = 'XAU_USD';
 
   const now = Math.floor(Date.now() / 1000);
   const from = now - (CANDLE_COUNT * 30 * 60); // 30 menit per candle
@@ -179,7 +158,12 @@ async function fetchCandlesWithEstafet(symbol) {
  * Eksekusi Utama Pipeline
  */
 async function main() {
-  console.log('🚀 Memulai siklus pengambilan data makro HybriOx-AI M30 (Fokus: XAUUSD, GBPJPY, EURUSD)...');
+  console.log('🚀 Memulai siklus pengambilan data makro HybriOx-AI M30 (Khusus XAUUSD)...');
+  const docRef = db.collection('macro_candles').doc('latest_m30');
+  const existingDoc = await docRef.get();
+  const existingData = existingDoc.exists ? existingDoc.data() : {};
+  const existingCandles = existingData.candles || {};
+
   const payloadData = {
     lastUpdated: new Date().toISOString(),
     status: 'success',
@@ -197,8 +181,10 @@ async function main() {
     } catch (err) {
       console.error(err.message);
       hasError = true;
-      payloadData.candles[symbol] = [];
-      payloadData.providersUsed[symbol] = 'FAILED';
+      const fallbackCandles = Array.isArray(existingCandles[symbol]) ? existingCandles[symbol] : [];
+      payloadData.candles[symbol] = fallbackCandles;
+      payloadData.providersUsed[symbol] = 'FAILED_KEPT_EXISTING';
+      console.warn(`🛡️ Mempertahankan ${fallbackCandles.length} candle lama untuk ${symbol} di Firestore.`);
     }
   }
 
@@ -206,7 +192,6 @@ async function main() {
     payloadData.status = 'partial_success';
   }
 
-  const docRef = db.collection('macro_candles').doc('latest_m30');
   await docRef.set(payloadData, { merge: true });
 
   console.log('✨ Data berhasil disimpan secara rolling ke Firestore (macro_candles/latest_m30). Selesai!');
