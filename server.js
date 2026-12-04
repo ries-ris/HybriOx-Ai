@@ -1,10 +1,11 @@
 /**
- * HybriOX Professional-Grade Backend Proxy & Asset Management Server (Final Master Version - Synced with HybriX HUD)
+ * HybriOX Autonomous Server & Asset Management Engine (autoServer.js)
+ * - Synced with XAUUSD M30 Pipeline (fetch-candles.js) & WIB/UTC Schedule (05:30 - 23:00 WIB, Mon-Fri, :05 & :35)
  * - Full Multi-Provider Support & High-Speed Racing Architecture (Twelve Data vs Finnhub vs Alpha Vantage)
  * - Strict Master Registry Whitelist (Authorized Instruments)
  * - WSM200InstitutionalStrategy (Top-Down M30 -> M15 -> M5 & Strict Net Profit Minimum $2.00 Validation)
  * - Autonomous Forex Factory News Guard (High-Impact USD Filter - 30 Min Window)
- * - Tier Distribution Pipeline, Tier Limits Sync, AI Strategy Endpoint & WebSocket Integration
+ * - Two-Way Tier Config Endpoint (GET /api/tier/config & POST /api/developer/config), Daily Signal Quota & WebSocket
  * - ES Module Syntax (Compatible with package.json "type": "module")
  */
 
@@ -15,7 +16,9 @@ import http from 'http';
 import { WebSocket, WebSocketServer } from 'ws';
 import admin from 'firebase-admin';
 
-// Inisialisasi Firebase Admin untuk Backend
+// ============================================================================
+// 1. INISIALISASI FIREBASE ADMIN
+// ============================================================================
 if (!admin.apps.length) {
     try {
         if (process.env.FIREBASE_SERVICE_ACCOUNT) {
@@ -39,12 +42,95 @@ const wss = new WebSocketServer({ server });
 app.use(cors());
 app.use(express.json());
 
-// 1. MASTER REGISTRY WHITELIST
+// ============================================================================
+// 2. KONFIGURASI UTAMA, WHITELIST & WAKTU WIB <-> UTC
+// ============================================================================
 const MASTER_WHITELIST = [
     "EURUSD", "GBPJPY", "XAUUSD"
 ];
 
-// 2. RUNTIME CONFIGURATION FOR API KEYS, PROVIDERS & TIER LIMITS
+// Jadwal aktif selaras dengan fetch-candles.js:
+// Senin-Jumat, 05:30 WIB s.d. 23:00 WIB (ekuivalen 22:30 UTC hari sebelumnya s.d. 16:00 UTC)
+const M30_START_MINUTES_WIB = 5 * 60 + 30; // 05:30 WIB
+const M30_END_MINUTES_WIB = 23 * 60;        // 23:00 WIB
+
+function getWibClock(date = new Date()) {
+    const formatter = new Intl.DateTimeFormat('en-US', {
+        timeZone: 'Asia/Jakarta',
+        weekday: 'short',
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: false
+    });
+
+    const parts = formatter.formatToParts(date);
+    const weekday = parts.find(p => p.type === 'weekday')?.value || '';
+    const hour = parseInt(parts.find(p => p.type === 'hour')?.value || '0', 10);
+    const minute = parseInt(parts.find(p => p.type === 'minute')?.value || '0', 10);
+
+    const dayMap = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
+    const dayIndex = dayMap[weekday] ?? -1;
+
+    return {
+        dayIndex,
+        weekday,
+        hour,
+        minute,
+        totalMinutes: hour * 60 + minute,
+        labelWib: `${weekday} ${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')} WIB`
+    };
+}
+
+function isActiveMarketWindowWib(date = new Date()) {
+    const wib = getWibClock(date);
+    const isWeekday = wib.dayIndex >= 1 && wib.dayIndex <= 5;
+    const isWithinWindow = wib.totalMinutes >= M30_START_MINUTES_WIB && wib.totalMinutes <= M30_END_MINUTES_WIB;
+
+    return {
+        allowed: isWeekday && isWithinWindow,
+        wib
+    };
+}
+
+function getCurrentWibDateKey(date = new Date()) {
+    return new Intl.DateTimeFormat('en-CA', {
+        timeZone: 'Asia/Jakarta',
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit'
+    }).format(date);
+}
+
+// Menyeragamkan timestamp ke format 'YYYY-MM-DD HH:mm:ss' (UTC) dan mengembalikan epoch ms
+function normalizeTimestampString(rawTime) {
+    if (typeof rawTime === 'number') {
+        const ms = rawTime < 1e12 ? rawTime * 1000 : rawTime;
+        return new Date(ms).toISOString().replace('T', ' ').slice(0, 19);
+    }
+
+    const str = String(rawTime).trim();
+    if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(str)) {
+        return str;
+    }
+
+    const isoCandidate = str.includes('T') ? str : str.replace(' ', 'T') + 'Z';
+    const parsed = new Date(isoCandidate);
+    if (!Number.isNaN(parsed.getTime())) {
+        return parsed.toISOString().replace('T', ' ').slice(0, 19);
+    }
+
+    return str;
+}
+
+function toEpochMs(rawTime) {
+    const norm = normalizeTimestampString(rawTime);
+    const parsed = new Date(norm.replace(' ', 'T') + 'Z').getTime();
+    return Number.isNaN(parsed) ? Date.now() : parsed;
+}
+
+// ============================================================================
+// 3. RUNTIME CONFIG, TIER QUOTA TRACKER & STATE OTONOM
+// ============================================================================
 let runtimeConfig = {
     twelveApiKey: process.env.TWELVE_DATA_API_KEY || '',
     finnhubKey: process.env.FINNHUB_KEY || '',
@@ -60,14 +146,57 @@ let runtimeConfig = {
     }
 };
 
-// State Otonom Backend
+let dailySignalTracker = {
+    dateWib: '',
+    counts: {
+        standard: 0,
+        premium: 0,
+        developer: 0
+    }
+};
+
+function syncDailyTrackerDate() {
+    const todayKey = getCurrentWibDateKey();
+    if (dailySignalTracker.dateWib !== todayKey) {
+        dailySignalTracker.dateWib = todayKey;
+        dailySignalTracker.counts = {
+            standard: 0,
+            premium: 0,
+            developer: 0
+        };
+    }
+}
+
+function normalizeTierKey(rawTier) {
+    const t = String(rawTier || 'free').toLowerCase().trim();
+    if (t === 'developer' || t === 'admin') return 'developer';
+    if (t === 'premium' || t === 'vip') return 'premium';
+    return 'standard';
+}
+
+function parsePositiveLimit(rawValue) {
+    if (rawValue === undefined || rawValue === null || String(rawValue).trim() === '') {
+        return null;
+    }
+    const parsed = Number(rawValue);
+    if (!Number.isFinite(parsed) || parsed < 0) return null;
+    return Math.floor(parsed);
+}
+
+function getTierDailySignalLimit(tierKey) {
+    const limits = runtimeConfig.tierLimits || {};
+    if (tierKey === 'developer') return null;
+    if (tierKey === 'premium') return parsePositiveLimit(limits.premiumSignalLimit);
+    return parsePositiveLimit(limits.standardSignalLimit);
+}
+
 let BackendState = {
     isRunning: true,
     econCalendarFilterActive: true,
     activeSessions: {
-        asia: { start: 5, end: 14 },     // 05:00 - 14:00
-        london: { start: 14, end: 22 },  // 14:00 - 22:00
-        newYork: { start: 20, end: 4 }   // 20:00 - 04:00
+        asia: { start: 5, end: 14 },
+        london: { start: 14, end: 22 },
+        newYork: { start: 20, end: 4 }
     },
     cachedNewsEvents: [],
     lastNewsFetchTime: 0
@@ -78,9 +207,9 @@ const backendLastSignalRecord = {};
 async function loadGlobalConfigFromFirebase() {
     try {
         if (db) {
-            let docSnap = await db.collection('settings').doc('global_config').get();
+            const docSnap = await db.collection('settings').doc('global_config').get();
             if (docSnap.exists) {
-                let data = docSnap.data();
+                const data = docSnap.data();
                 runtimeConfig.twelveApiKey = data.twelveApiKey !== undefined ? data.twelveApiKey : (process.env.TWELVE_DATA_API_KEY || '');
                 runtimeConfig.finnhubKey = data.finnhubKey !== undefined ? data.finnhubKey : (process.env.FINNHUB_KEY || '');
                 runtimeConfig.alphaVantageKey = data.alphaVantageKey !== undefined ? data.alphaVantageKey : (process.env.ALPHA_VANTAGE_KEY || '');
@@ -112,7 +241,6 @@ const PROVIDERS = {
 const marketCache = new Map();
 const CACHE_TTL = 15000;
 
-// Pembersih Cache Otomatis untuk Mencegah Memory Leak (Produksi)
 setInterval(() => {
     const now = Date.now();
     for (const [key, val] of marketCache.entries()) {
@@ -133,9 +261,11 @@ function formatSymbolForProvider(cleanSymbol, provider) {
     return cleanSymbol;
 }
 
-// MODUL PENGAMAN: FOREX FACTORY PUBLIC ECONOMIC CALENDAR (Jendela 30 Menit)
+// ============================================================================
+// 4. NEWS GUARD (FOREX FACTORY PUBLIC ECONOMIC CALENDAR)
+// ============================================================================
 async function fetchAndCacheEconomicCalendar() {
-    let now = Date.now();
+    const now = Date.now();
     if (now - BackendState.lastNewsFetchTime < 14400000 && BackendState.cachedNewsEvents.length > 0) {
         return BackendState.cachedNewsEvents;
     }
@@ -156,17 +286,17 @@ async function fetchAndCacheEconomicCalendar() {
 async function isHighImpactNewsBlackout() {
     if (!BackendState.econCalendarFilterActive) return false;
 
-    let events = await fetchAndCacheEconomicCalendar();
+    const events = await fetchAndCacheEconomicCalendar();
     if (!events || events.length === 0) return false;
 
-    let currentTime = Date.now();
-    let blackoutWindowMs = 30 * 60 * 1000; // 30 Menit sebelum & sesudah berita
+    const currentTime = Date.now();
+    const blackoutWindowMs = 30 * 60 * 1000;
 
-    for (let ev of events) {
+    for (const ev of events) {
         if (ev.country === 'USD' && ev.impact && ev.impact.toLowerCase() === 'high') {
-            let eventTime = new Date(ev.date).getTime();
+            const eventTime = new Date(ev.date).getTime();
             if (!isNaN(eventTime)) {
-                let timeDiff = eventTime - currentTime;
+                const timeDiff = eventTime - currentTime;
                 if (timeDiff >= -blackoutWindowMs && timeDiff <= blackoutWindowMs) {
                     console.log(`[News Blackout Active] Berita High-Impact USD terdeteksi: "${ev.title}" pada pukul ${ev.date}. Sinyal ditahan.`);
                     return true;
@@ -177,46 +307,93 @@ async function isHighImpactNewsBlackout() {
     return false;
 }
 
-// MACRO CACHE M30 DARI FIRESTORE
+// ============================================================================
+// 5. MACRO CACHE M30 DARI FIRESTORE (TERNORMALISASI & SYNC DENGAN FETCH-CANDLES)
+// ============================================================================
+let macroCacheState = {
+    lastUpdatedFirestore: null,
+    lastFetchedAt: 0,
+    candlesBySymbol: {}
+};
+
 async function getMacroCache400(pairSymbol) {
+    const cleanSym = (pairSymbol || "").toUpperCase();
+    const now = Date.now();
+
+    if (
+        macroCacheState.candlesBySymbol[cleanSym] &&
+        macroCacheState.candlesBySymbol[cleanSym].length > 0 &&
+        now - macroCacheState.lastFetchedAt < 120000
+    ) {
+        return macroCacheState.candlesBySymbol[cleanSym].slice(-400);
+    }
+
     try {
         if (db) {
-            let docSnap = await db.collection('macro_candles').doc('latest_m30').get();
+            const docSnap = await db.collection('macro_candles').doc('latest_m30').get();
             if (docSnap.exists) {
-                let data = docSnap.data();
-                let cleanSym = (pairSymbol || "").toUpperCase();
-                
-                if (data.candles && Array.isArray(data.candles[cleanSym]) && data.candles[cleanSym].length > 0) {
-                    return data.candles[cleanSym].slice(-400);
+                const data = docSnap.data();
+                const rawList = data?.candles?.[cleanSym];
+
+                if (Array.isArray(rawList) && rawList.length > 0) {
+                    const normalized = rawList
+                        .map(item => {
+                            if (Array.isArray(item)) {
+                                return [
+                                    toEpochMs(item[0]),
+                                    Number(item[1]),
+                                    Number(item[2]),
+                                    Number(item[3]),
+                                    Number(item[4]),
+                                    Number(item[5] || 0)
+                                ];
+                            }
+                            return [
+                                toEpochMs(item.time),
+                                Number(item.open),
+                                Number(item.high),
+                                Number(item.low),
+                                Number(item.close),
+                                Number(item.volume || 0)
+                            ];
+                        })
+                        .sort((a, b) => a[0] - b[0])
+                        .slice(-400);
+
+                    macroCacheState.candlesBySymbol[cleanSym] = normalized;
+                    macroCacheState.lastUpdatedFirestore = data.lastUpdated || null;
+                    macroCacheState.lastFetchedAt = now;
+
+                    return normalized;
                 }
             }
         }
     } catch (e) {
-        console.log(`[Macro Cache Warning] Gagal memuat cache Firestore untuk ${pairSymbol}:`, e.message);
+        console.log(`[Macro Cache Warning] Gagal memuat cache Firestore untuk ${cleanSym}:`, e.message);
     }
-    return [];
+    return macroCacheState.candlesBySymbol[cleanSym] || [];
 }
 
 const delay = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 
-// =============================
-// SISTEM RACING + SAFE RETRY 
-// =============================
+// ============================================================================
+// 6. SISTEM RACING + SAFE RETRY
+// ============================================================================
 async function fetchCandlesWithRacing(pairSymbol, timeframeMinutes, maxRetries = 2) {
-    let cleanSymbol = pairSymbol.toUpperCase();
-    let intervalParam = timeframeMinutes === 15 ? '15min' : '5min';
-    let resolutionParam = timeframeMinutes === 15 ? '15' : '5';
+    const cleanSymbol = pairSymbol.toUpperCase();
+    const intervalParam = timeframeMinutes === 15 ? '15min' : '5min';
+    const resolutionParam = timeframeMinutes === 15 ? '15' : '5';
 
     const taskTwelve = async () => {
-        let activeKey = runtimeConfig.twelveApiKey || process.env.TWELVE_DATA_API_KEY;
+        const activeKey = runtimeConfig.twelveApiKey || process.env.TWELVE_DATA_API_KEY;
         if (!activeKey) throw new Error("Twelve Data key kosong");
-        let formattedSym = formatSymbolForProvider(cleanSymbol, 'twelveData');
-        let url = `${PROVIDERS.twelveData.baseUrl}/time_series?symbol=${encodeURIComponent(formattedSym)}&interval=${intervalParam}&outputsize=200&apikey=${activeKey}`;
-        let res = await axios.get(url, { timeout: 6000 });
-        let data = res.data;
+        const formattedSym = formatSymbolForProvider(cleanSymbol, 'twelveData');
+        const url = `${PROVIDERS.twelveData.baseUrl}/time_series?symbol=${encodeURIComponent(formattedSym)}&interval=${intervalParam}&outputsize=200&apikey=${activeKey}`;
+        const res = await axios.get(url, { timeout: 6000 });
+        const data = res.data;
         if (data && data.values && Array.isArray(data.values)) {
-            let candles = data.values.reverse().map(item => [
-                new Date(item.datetime).getTime(),
+            const candles = data.values.reverse().map(item => [
+                toEpochMs(item.datetime),
                 parseFloat(item.open), parseFloat(item.high), parseFloat(item.low), parseFloat(item.close), parseFloat(item.volume || 100)
             ]);
             if (candles.length > 0) return { provider: 'TwelveData', candles };
@@ -225,19 +402,19 @@ async function fetchCandlesWithRacing(pairSymbol, timeframeMinutes, maxRetries =
     };
 
     const taskFinnhub = async () => {
-        let apiKey = runtimeConfig.finnhubKey || process.env.FINNHUB_KEY;
+        const apiKey = runtimeConfig.finnhubKey || process.env.FINNHUB_KEY;
         if (!apiKey) throw new Error("Finnhub key kosong");
-        let isFx = cleanSymbol.length === 6 || cleanSymbol.includes('XAU');
-        let finnhubSym = cleanSymbol.includes('XAU') ? 'XAU_USD' : cleanSymbol;
-        let now = Math.floor(Date.now() / 1000);
-        let fromTime = now - (5 * 24 * 60 * 60); 
-        let url = isFx 
+        const isFx = cleanSymbol.length === 6 || cleanSymbol.includes('XAU');
+        const finnhubSym = cleanSymbol.includes('XAU') ? 'XAU_USD' : cleanSymbol;
+        const now = Math.floor(Date.now() / 1000);
+        const fromTime = now - (5 * 24 * 60 * 60);
+        const url = isFx
             ? `${PROVIDERS.finnhub.baseUrl}/forex/candle?symbol=OANDA:${finnhubSym}&resolution=${resolutionParam}&from=${fromTime}&to=${now}&token=${apiKey}`
             : `${PROVIDERS.finnhub.baseUrl}/stock/candle?symbol=${cleanSymbol}&resolution=${resolutionParam}&from=${fromTime}&to=${now}&token=${apiKey}`;
-        let res = await axios.get(url, { timeout: 6000 });
-        let data = res.data;
+        const res = await axios.get(url, { timeout: 6000 });
+        const data = res.data;
         if (data && data.s === 'ok' && Array.isArray(data.t)) {
-            let candles = data.t.map((t, idx) => [
+            const candles = data.t.map((t, idx) => [
                 t * 1000,
                 parseFloat(data.o[idx]), parseFloat(data.h[idx]), parseFloat(data.l[idx]), parseFloat(data.c[idx]), parseFloat(data.v[idx] || 100)
             ]);
@@ -247,22 +424,23 @@ async function fetchCandlesWithRacing(pairSymbol, timeframeMinutes, maxRetries =
     };
 
     const taskAlpha = async () => {
-        let apiKey = runtimeConfig.alphaVantageKey || process.env.ALPHA_VANTAGE_KEY;
+        const apiKey = runtimeConfig.alphaVantageKey || process.env.ALPHA_VANTAGE_KEY;
         if (!apiKey) throw new Error("Alpha Vantage key kosong");
-        let isFx = cleanSymbol.length === 6 || cleanSymbol.includes('XAU');
-        let base = cleanSymbol.slice(0, 3);
-        let quote = cleanSymbol.slice(3);
-        if (cleanSymbol.includes('XAU')) { base = 'XAU'; quote = 'USD'; }
-        let url = isFx
-            ? `${PROVIDERS.alphaVantage.baseUrl}?function=FX_INTRADAY&from_symbol=${base}&to_symbol=${quote}&interval=${intervalParam}&outputsize=full&apikey=${apiKey}`
+        const isFx = cleanSymbol.length === 6 || cleanSymbol.includes('XAU');
+        const base = cleanSymbol.slice(0, 3);
+        const quote = cleanSymbol.slice(3);
+        const finalBase = cleanSymbol.includes('XAU') ? 'XAU' : base;
+        const finalQuote = cleanSymbol.includes('XAU') ? 'USD' : quote;
+        const url = isFx
+            ? `${PROVIDERS.alphaVantage.baseUrl}?function=FX_INTRADAY&from_symbol=${finalBase}&to_symbol=${finalQuote}&interval=${intervalParam}&outputsize=full&apikey=${apiKey}`
             : `${PROVIDERS.alphaVantage.baseUrl}?function=TIME_SERIES_INTRADAY&symbol=${cleanSymbol}&interval=${intervalParam}&outputsize=full&apikey=${apiKey}`;
-        let res = await axios.get(url, { timeout: 7000 });
-        let data = res.data;
-        let timeSeriesKey = Object.keys(data).find(k => k.includes('Time Series'));
+        const res = await axios.get(url, { timeout: 7000 });
+        const data = res.data;
+        const timeSeriesKey = Object.keys(data).find(k => k.includes('Time Series'));
         if (timeSeriesKey && data[timeSeriesKey]) {
-            let tsData = data[timeSeriesKey];
-            let candles = Object.entries(tsData).map(([timestamp, vals]) => [
-                new Date(timestamp).getTime(),
+            const tsData = data[timeSeriesKey];
+            const candles = Object.entries(tsData).map(([timestamp, vals]) => [
+                toEpochMs(timestamp),
                 parseFloat(vals['1. open']), parseFloat(vals['2. high']), parseFloat(vals['3. low']), parseFloat(vals['4. close']), parseFloat(vals['5. volume'] || 100)
             ]).sort((a, b) => a[0] - b[0]);
             if (candles.length > 0) return { provider: 'AlphaVantage', candles };
@@ -272,7 +450,7 @@ async function fetchCandlesWithRacing(pairSymbol, timeframeMinutes, maxRetries =
 
     for (let attempt = 1; attempt <= maxRetries; attempt++) {
         try {
-            let winner = await Promise.any([taskTwelve(), taskFinnhub(), taskAlpha()]);
+            const winner = await Promise.any([taskTwelve(), taskFinnhub(), taskAlpha()]);
             if (winner && winner.candles && winner.candles.length > 0) {
                 return winner.candles;
             }
@@ -286,31 +464,33 @@ async function fetchCandlesWithRacing(pairSymbol, timeframeMinutes, maxRetries =
     return [];
 }
 
-// MESIN INSTITUSIONAL
+// ============================================================================
+// 7. MESIN INSTITUSIONAL & WSM-200 GOLD STRICT ENGINE
+// ============================================================================
 async function runInstitutionalEnginePipeline(pairSymbol, timeframe) {
     if (!BackendState.isRunning) {
         return null;
     }
 
     try {
-        let [m15Candles, m5Candles] = await Promise.all([
+        const [m15Candles, m5Candles] = await Promise.all([
             fetchCandlesWithRacing(pairSymbol, 15),
             fetchCandlesWithRacing(pairSymbol, 5)
         ]);
 
-        let m30MacroCandles = await getMacroCache400(pairSymbol);
+        const m30MacroCandles = await getMacroCache400(pairSymbol);
 
         if (m15Candles.length < 50 || m30MacroCandles.length < 50 || m5Candles.length < 10) {
             return { status: 'NO_SIGNAL', reason: 'Data multi-timeframe belum lengkap.' };
         }
 
-        let signalResult = evaluateWSM200InstitutionalStrategy(m30MacroCandles, m15Candles, m5Candles, pairSymbol);
+        const signalResult = evaluateWSM200InstitutionalStrategy(m30MacroCandles, m15Candles, m5Candles, pairSymbol);
 
         if (signalResult && signalResult.status === 'TRIGGERED') {
-            let currentCandleTime = m15Candles[m15Candles.length - 1][0];
-            let currentPrice = m15Candles[m15Candles.length - 1][4];
-            let stratContextKey = `${pairSymbol}_wsm200_sniper_m5`;
-            let lastStratRecord = backendLastSignalRecord[stratContextKey];
+            const currentCandleTime = m15Candles[m15Candles.length - 1][0];
+            const currentPrice = m15Candles[m15Candles.length - 1][4];
+            const stratContextKey = `${pairSymbol}_wsm200_sniper_m5`;
+            const lastStratRecord = backendLastSignalRecord[stratContextKey];
 
             if (lastStratRecord && currentCandleTime <= lastStratRecord.candleTime) {
                 return { status: 'NO_SIGNAL' };
@@ -330,49 +510,48 @@ async function runInstitutionalEnginePipeline(pairSymbol, timeframe) {
     }
 }
 
-// WSM-200 GOLD STRICT ENGINE (Dengan Validasi Net Profit Minimal $2.00 & Tanpa Fallback)
 function evaluateWSM200InstitutionalStrategy(candlesM30, candlesM15, candlesM5, pairSymbol) {
-    let cleanSym = (pairSymbol || "").toUpperCase();
-    let isGold = cleanSym.includes("XAU") || cleanSym.includes("GOLD");
+    const cleanSym = (pairSymbol || "").toUpperCase();
+    const isGold = cleanSym.includes("XAU") || cleanSym.includes("GOLD");
     if (!isGold) return { status: 'NO_SIGNAL' };
 
-    let currentPrice = candlesM5[candlesM5.length - 1][4];
+    const currentPrice = candlesM5[candlesM5.length - 1][4];
 
     // 1. MAKRO M30: Menentukan Bias Arah (Discount Buy / Premium Sell)
-    let m30Sample = candlesM30.slice(-400);
-    let m30High = m30Sample.length > 0 ? Math.max(...m30Sample.map(c => c[2])) : currentPrice;
-    let m30Low = m30Sample.length > 0 ? Math.min(...m30Sample.map(c => c[3])) : currentPrice;
-    let m30Equilibrium = (m30High + m30Low) / 2;
-    let macroBias = currentPrice < m30Equilibrium ? 'DISCOUNT_BUY' : 'PREMIUM_SELL';
+    const m30Sample = candlesM30.slice(-400);
+    const m30High = m30Sample.length > 0 ? Math.max(...m30Sample.map(c => c[2])) : currentPrice;
+    const m30Low = m30Sample.length > 0 ? Math.min(...m30Sample.map(c => c[3])) : currentPrice;
+    const m30Equilibrium = (m30High + m30Low) / 2;
+    const macroBias = currentPrice < m30Equilibrium ? 'DISCOUNT_BUY' : 'PREMIUM_SELL';
 
     // 2. STRUKTUR M15: Penentuan S/R untuk Target TP
-    let m15Sample = candlesM15.slice(-200);
-    let m15Supports = [];
-    let m15Resistances = [];
+    const m15Sample = candlesM15.slice(-200);
+    const m15Supports = [];
+    const m15Resistances = [];
 
     for (let i = 2; i < m15Sample.length - 2; i++) {
-        let h = m15Sample[i][2];
-        let l = m15Sample[i][3];
-        if (h > m15Sample[i-1][2] && h > m15Sample[i-2][2] && h > m15Sample[i+1][2] && h > m15Sample[i+2][2]) {
+        const h = m15Sample[i][2];
+        const l = m15Sample[i][3];
+        if (h > m15Sample[i - 1][2] && h > m15Sample[i - 2][2] && h > m15Sample[i + 1][2] && h > m15Sample[i + 2][2]) {
             m15Resistances.push(h);
         }
-        if (l < m15Sample[i-1][3] && l < m15Sample[i-2][3] && l < m15Sample[i+1][3] && l < m15Sample[i+2][3]) {
+        if (l < m15Sample[i - 1][3] && l < m15Sample[i - 2][3] && l < m15Sample[i + 1][3] && l < m15Sample[i + 2][3]) {
             m15Supports.push(l);
         }
     }
 
     // 3. STRUKTUR M5: Penentuan S/R Mikro untuk Basis Stop Loss (SL)
-    let m5Sample = candlesM5.slice(-200);
-    let m5Supports = [];
-    let m5Resistances = [];
+    const m5Sample = candlesM5.slice(-200);
+    const m5Supports = [];
+    const m5Resistances = [];
 
     for (let i = 2; i < m5Sample.length - 2; i++) {
-        let h = m5Sample[i][2];
-        let l = m5Sample[i][3];
-        if (h > m5Sample[i-1][2] && h > m5Sample[i-2][2] && h > m5Sample[i+1][2] && h > m5Sample[i+2][2]) {
+        const h = m5Sample[i][2];
+        const l = m5Sample[i][3];
+        if (h > m5Sample[i - 1][2] && h > m5Sample[i - 2][2] && h > m5Sample[i + 1][2] && h > m5Sample[i + 2][2]) {
             m5Resistances.push(h);
         }
-        if (l < m5Sample[i-1][3] && l < m5Sample[i-2][3] && l < m5Sample[i+1][3] && l < m5Sample[i+2][3]) {
+        if (l < m5Sample[i - 1][3] && l < m5Sample[i - 2][3] && l < m5Sample[i + 1][3] && l < m5Sample[i + 2][3]) {
             m5Supports.push(l);
         }
     }
@@ -380,23 +559,23 @@ function evaluateWSM200InstitutionalStrategy(candlesM30, candlesM15, candlesM5, 
     let actionType = null;
     let targetSupport = null;
     let targetResistance = null;
-    let zoneThreshold = 4.0;
+    const zoneThreshold = 4.0;
 
     // 4. EKSEKUSI M5: Konfirmasi Titik Entry
     if (macroBias === 'DISCOUNT_BUY') {
-        let validSupports = m15Supports.filter(s => s < currentPrice);
+        const validSupports = m15Supports.filter(s => s < currentPrice);
         if (validSupports.length > 0) {
             targetSupport = Math.max(...validSupports);
-            let m5RecentLows = candlesM5.length >= 6 ? Math.min(...candlesM5.slice(-6).map(c => c[3])) : currentPrice;
+            const m5RecentLows = candlesM5.length >= 6 ? Math.min(...candlesM5.slice(-6).map(c => c[3])) : currentPrice;
             if (Math.abs(m5RecentLows - targetSupport) <= zoneThreshold || (currentPrice >= targetSupport && currentPrice <= targetSupport + (zoneThreshold * 1.5))) {
                 actionType = 'BUY_LIMIT';
             }
         }
     } else {
-        let validResistances = m15Resistances.filter(r => r > currentPrice);
+        const validResistances = m15Resistances.filter(r => r > currentPrice);
         if (validResistances.length > 0) {
             targetResistance = Math.min(...validResistances);
-            let m5RecentHighs = candlesM5.length >= 6 ? Math.max(...candlesM5.slice(-6).map(c => c[2])) : currentPrice;
+            const m5RecentHighs = candlesM5.length >= 6 ? Math.max(...candlesM5.slice(-6).map(c => c[2])) : currentPrice;
             if (Math.abs(m5RecentHighs - targetResistance) <= zoneThreshold || (currentPrice <= targetResistance && currentPrice >= targetResistance - (zoneThreshold * 1.5))) {
                 actionType = 'SELL_LIMIT';
             }
@@ -407,12 +586,12 @@ function evaluateWSM200InstitutionalStrategy(candlesM30, candlesM15, candlesM5, 
         return { status: 'NO_SIGNAL' };
     }
 
-    let entryPrice = currentPrice;
+    const entryPrice = currentPrice;
 
     // 5. STOP LOSS M5 DINAMIS + BUFFER ATR
-    let trList = [];
+    const trList = [];
     for (let i = 1; i < candlesM5.length; i++) {
-        let high = candlesM5[i][2], low = candlesM5[i][3], prevClose = candlesM5[i - 1][4];
+        const high = candlesM5[i][2], low = candlesM5[i][3], prevClose = candlesM5[i - 1][4];
         trList.push(Math.max(high - low, Math.abs(high - prevClose), Math.abs(low - prevClose)));
     }
 
@@ -423,44 +602,41 @@ function evaluateWSM200InstitutionalStrategy(candlesM30, candlesM15, candlesM5, 
         }
     }
 
-    let baseAtr = trList.length >= effectiveLookback 
-        ? (trList.slice(-effectiveLookback).reduce((a, b) => a + b, 0) / effectiveLookback) 
+    const baseAtr = trList.length >= effectiveLookback
+        ? (trList.slice(-effectiveLookback).reduce((a, b) => a + b, 0) / effectiveLookback)
         : (currentPrice * 0.001);
-    
-    let clampedAtr = Math.max(7.5, Math.min(20, baseAtr * 0.75));
-    let goldStructuralBuffer = Math.max(1.5, clampedAtr);
+
+    const clampedAtr = Math.max(7.5, Math.min(20, baseAtr * 0.75));
+    const goldStructuralBuffer = Math.max(1.5, clampedAtr);
 
     let sl = 0;
     let rawTargets = [];
 
     if (actionType === 'BUY_LIMIT') {
-        let validM5Supports = m5Supports.filter(s => s < entryPrice);
-        let baseM5Support = validM5Supports.length > 0 ? Math.max(...validM5Supports) : (entryPrice - 2.0);
+        const validM5Supports = m5Supports.filter(s => s < entryPrice);
+        const baseM5Support = validM5Supports.length > 0 ? Math.max(...validM5Supports) : (entryPrice - 2.0);
         sl = Number((baseM5Support - goldStructuralBuffer).toFixed(2));
 
-        let upperResistances = m15Resistances.filter(r => r > entryPrice).sort((a, b) => a - b);
-        rawTargets = upperResistances;
+        rawTargets = m15Resistances.filter(r => r > entryPrice).sort((a, b) => a - b);
     } else {
-        let validM5Resistances = m5Resistances.filter(r => r > entryPrice);
-        let baseM5Resistance = validM5Resistances.length > 0 ? Math.min(...validM5Resistances) : (entryPrice + 2.0);
+        const validM5Resistances = m5Resistances.filter(r => r > entryPrice);
+        const baseM5Resistance = validM5Resistances.length > 0 ? Math.min(...validM5Resistances) : (entryPrice + 2.0);
         sl = Number((baseM5Resistance + goldStructuralBuffer).toFixed(2));
 
-        let lowerSupports = m15Supports.filter(s => s < entryPrice).sort((a, b) => b - a);
-        rawTargets = lowerSupports;
+        rawTargets = m15Supports.filter(s => s < entryPrice).sort((a, b) => b - a);
     }
 
     // 6. VALIDASI STRICT: TARGET BERSIH MINIMAL $2.00 BERDASARKAN SNR M15 TANPA FALLBACK
-    let brokerSpread = 0.36;     // Spread riil MT5 ($0.36)
-    let brokerCommission = 0.07; // Komisi broker standar ($0.07)
-    let safetyBuffer = 0.25;     // Buffer pengaman ($0.25)
-    let totalCostDeduction = brokerSpread + brokerCommission + safetyBuffer; // Total $0.68
+    const brokerSpread = 0.36;
+    const brokerCommission = 0.07;
+    const safetyBuffer = 0.25;
+    const totalCostDeduction = brokerSpread + brokerCommission + safetyBuffer;
+    const targetNetMinimumUsd = 2.0;
 
-    let targetNetMinimumUsd = 2.0; // Target bersih minimal $2.00
-
-    let validTargets = [];
-    for (let targetPrice of rawTargets) {
-        let rawDistanceUsd = Math.abs(targetPrice - entryPrice);
-        let netDistanceUsd = rawDistanceUsd - totalCostDeduction;
+    const validTargets = [];
+    for (const targetPrice of rawTargets) {
+        const rawDistanceUsd = Math.abs(targetPrice - entryPrice);
+        const netDistanceUsd = rawDistanceUsd - totalCostDeduction;
 
         if (netDistanceUsd >= targetNetMinimumUsd) {
             validTargets.push(targetPrice);
@@ -468,16 +644,16 @@ function evaluateWSM200InstitutionalStrategy(candlesM30, candlesM15, candlesM5, 
     }
 
     if (validTargets.length === 0) {
-        return { 
-            status: 'NO_SIGNAL', 
-            reason: 'Ditolak: Struktur SNR M15 tidak memenuhi syarat minimum net profit $2.00 setelah dikurangi biaya transaksi.' 
+        return {
+            status: 'NO_SIGNAL',
+            reason: 'Ditolak: Struktur SNR M15 tidak memenuhi syarat minimum net profit $2.00 setelah dikurangi biaya transaksi.'
         };
     }
 
-    let tp1 = validTargets[0] || null;
-    let tp2 = validTargets.length > 1 ? validTargets[1] : null;
-    let tp3 = validTargets.length > 2 ? validTargets[2] : null;
-    let tpCount = validTargets.length;
+    const tp1 = validTargets[0] || null;
+    const tp2 = validTargets.length > 1 ? validTargets[1] : null;
+    const tp3 = validTargets.length > 2 ? validTargets[2] : null;
+    const tpCount = validTargets.length;
 
     return {
         signalId: 'WSM200_GOLD_STRICT_' + Date.now(),
@@ -501,13 +677,17 @@ function evaluateWSM200InstitutionalStrategy(candlesM30, candlesM15, candlesM5, 
     };
 }
 
-
-// REST API ENDPOINTS
+// ============================================================================
+// 8. REST API ENDPOINTS (TERMASUK GET /api/tier/config & POST /api/developer/config)
+// ============================================================================
 app.get('/api/health', (req, res) => {
+    const windowCheck = isActiveMarketWindowWib();
     return res.json({
         status: 'online',
         isRunning: BackendState.isRunning,
         whitelist: MASTER_WHITELIST,
+        wibNow: windowCheck.wib.labelWib,
+        isWithinActiveM30Schedule: windowCheck.allowed,
         timestamp: Date.now()
     });
 });
@@ -515,12 +695,59 @@ app.get('/api/health', (req, res) => {
 app.get('/api/macro/latest', async (req, res) => {
     try {
         if (!db) return res.status(500).json({ success: false, message: 'Firestore belum diinisialisasi.' });
-        let docSnap = await db.collection('macro_candles').doc('latest_m30').get();
+        const docSnap = await db.collection('macro_candles').doc('latest_m30').get();
         if (!docSnap.exists) return res.status(404).json({ success: false, message: 'Data M30 belum tersedia.' });
         return res.json(docSnap.data());
     } catch (error) {
         return res.status(500).json({ success: false, error: error.message });
     }
+});
+
+app.get('/api/tier/config', (req, res) => {
+    syncDailyTrackerDate();
+
+    const requestedTier = req.query.tier ? normalizeTierKey(req.query.tier) : null;
+    const standardLimit = getTierDailySignalLimit('standard');
+    const premiumLimit = getTierDailySignalLimit('premium');
+
+    const payload = {
+        success: true,
+        dateWib: dailySignalTracker.dateWib,
+        activeTier: runtimeConfig.tier || 'free',
+        selectedVipStrategy: runtimeConfig.selectedVipStrategy || '',
+        tierLimits: {
+            standardSignalLimit: runtimeConfig.tierLimits.standardSignalLimit ?? '',
+            standardScanLimit: runtimeConfig.tierLimits.standardScanLimit ?? '',
+            premiumSignalLimit: runtimeConfig.tierLimits.premiumSignalLimit ?? '',
+            premiumScanLimit: runtimeConfig.tierLimits.premiumScanLimit ?? ''
+        },
+        dailyUsage: {
+            standard: {
+                sentToday: dailySignalTracker.counts.standard,
+                dailyLimit: standardLimit,
+                remainingToday: standardLimit === null ? null : Math.max(0, standardLimit - dailySignalTracker.counts.standard)
+            },
+            premium: {
+                sentToday: dailySignalTracker.counts.premium,
+                dailyLimit: premiumLimit,
+                remainingToday: premiumLimit === null ? null : Math.max(0, premiumLimit - dailySignalTracker.counts.premium)
+            }
+        }
+    };
+
+    if (requestedTier) {
+        const limitForTier = getTierDailySignalLimit(requestedTier);
+        const sentForTier = dailySignalTracker.counts[requestedTier] || 0;
+        payload.clientTierInfo = {
+            tierKey: requestedTier,
+            tierTarget: requestedTier === 'developer' ? 'DEVELOPER_FULL_ACCESS' : requestedTier.toUpperCase(),
+            sentToday: sentForTier,
+            dailyLimit: limitForTier,
+            remainingToday: limitForTier === null ? null : Math.max(0, limitForTier - sentForTier)
+        };
+    }
+
+    return res.json(payload);
 });
 
 app.post('/api/verify-dev', (req, res) => {
@@ -542,7 +769,6 @@ app.post('/api/developer/config', async (req, res) => {
             selectedVipStrategy
         } = req.body || {};
 
-        // Jika menyertakan password (dari tombol Simpan Global Override), validasi dengan DEV_PASSWORD
         if (password !== undefined) {
             const devPassword = process.env.DEV_PASSWORD;
             if (!devPassword || String(password).trim() !== devPassword) {
@@ -550,7 +776,7 @@ app.post('/api/developer/config', async (req, res) => {
             }
         }
 
-        let firestoreUpdate = { updatedAt: new Date().toISOString() };
+        const firestoreUpdate = { updatedAt: new Date().toISOString() };
 
         if (twelveApiKey !== undefined && twelveApiKey.trim() !== '') {
             runtimeConfig.twelveApiKey = twelveApiKey.trim();
@@ -602,13 +828,20 @@ app.post('/api/developer/config', async (req, res) => {
             await db.collection('settings').doc('global_config').set(firestoreUpdate, { merge: true });
         }
 
-        return res.json({ success: true });
+        syncDailyTrackerDate();
+
+        return res.json({
+            success: true,
+            activeTier: runtimeConfig.tier,
+            selectedVipStrategy: runtimeConfig.selectedVipStrategy,
+            tierLimits: runtimeConfig.tierLimits,
+            dailyUsage: dailySignalTracker.counts
+        });
     } catch (error) {
         return res.status(500).json({ success: false, error: error.message });
     }
 });
 
-// ENDPOINT AI GENERATED & STRATEGY BUILDER (SINKRON DENGAN FRONTEND)
 app.post('/api/ai/generate-strategy', async (req, res) => {
     try {
         const { prompt, customApiKey } = req.body || {};
@@ -670,7 +903,7 @@ app.get('/api/proxy/candles', async (req, res) => {
         } else if (provider === 'finnhub') {
             const apiKey = runtimeConfig.finnhubKey || process.env.FINNHUB_KEY || "c8888888888888888888";
             const isFx = isForex === 'true';
-            let targetUrl = isFx 
+            const targetUrl = isFx
                 ? `${PROVIDERS.finnhub.baseUrl}/forex/candle?symbol=OANDA:${finnhubSymbol || cleanSymbol}&resolution=${resolution || '15'}&from=${from}&to=${to}&token=${apiKey}`
                 : `${PROVIDERS.finnhub.baseUrl}/stock/candle?symbol=${cleanSymbol}&resolution=${resolution || '15'}&from=${from}&to=${to}&token=${apiKey}`;
             const response = await axios.get(targetUrl);
@@ -679,7 +912,7 @@ app.get('/api/proxy/candles', async (req, res) => {
             const apiKey = runtimeConfig.alphaVantageKey || process.env.ALPHA_VANTAGE_KEY || "demo";
             const isFx = isForex === 'true';
             const daily = isDaily === 'true';
-            let targetUrl = isFx
+            const targetUrl = isFx
                 ? (daily ? `${PROVIDERS.alphaVantage.baseUrl}?function=FX_DAILY&from_symbol=${base}&to_symbol=${quote}&outputsize=full&apikey=${apiKey}` : `${PROVIDERS.alphaVantage.baseUrl}?function=FX_INTRADAY&from_symbol=${base}&to_symbol=${quote}&interval=${interval || '15min'}&outputsize=full&apikey=${apiKey}`)
                 : (daily ? `${PROVIDERS.alphaVantage.baseUrl}?function=TIME_SERIES_DAILY&symbol=${cleanSymbol}&outputsize=full&apikey=${apiKey}` : `${PROVIDERS.alphaVantage.baseUrl}?function=TIME_SERIES_INTRADAY&symbol=${cleanSymbol}&interval=${interval || '15min'}&outputsize=full&apikey=${apiKey}`);
             const response = await axios.get(targetUrl);
@@ -743,51 +976,95 @@ app.post('/api/sync', (req, res) => {
     return res.json({ success: true, data: tradeRecord });
 });
 
-// TIER PIPELINE
-function routeSignalThroughTierPipeline(signalData, clientTier) {
-    const tier = (clientTier || 'free').toLowerCase();
+// ============================================================================
+// 9. TIER PIPELINE & WEBSOCKET BROADCAST
+// ============================================================================
+function routeSignalThroughTierPipeline(signalData, clientTier, consumeQuota = false) {
+    syncDailyTrackerDate();
 
-    if (tier === 'developer' || tier === 'admin') {
-        return { 
-            ...signalData, 
-            tierTarget: 'DEVELOPER_FULL_ACCESS', 
-            allowed: true 
+    const tierKey = normalizeTierKey(clientTier);
+    const tierTarget = tierKey === 'developer'
+        ? 'DEVELOPER_FULL_ACCESS'
+        : tierKey.toUpperCase();
+
+    const dailyLimit = getTierDailySignalLimit(tierKey);
+    const currentCount = dailySignalTracker.counts[tierKey] || 0;
+
+    if (dailyLimit !== null && currentCount >= dailyLimit) {
+        return {
+            ...signalData,
+            tierTarget,
+            allowed: false,
+            blockedReason: `Kuota sinyal harian untuk tier ${tierTarget} sudah tercapai (${currentCount}/${dailyLimit}).`
         };
     }
 
-    if (tier === 'free' || !tier) {
-        return { ...signalData, tierTarget: 'STANDARD', allowed: true };
-    } 
-    else if (tier === 'premium' || tier === 'vip') {
-        return { ...signalData, tierTarget: 'PREMIUM', allowed: true };
+    if (consumeQuota) {
+        dailySignalTracker.counts[tierKey] = currentCount + 1;
     }
-    return null;
+
+    const updatedCount = dailySignalTracker.counts[tierKey];
+
+    return {
+        ...signalData,
+        tierTarget,
+        allowed: true,
+        quotaInfo: {
+            dateWib: dailySignalTracker.dateWib,
+            sentToday: updatedCount,
+            dailyLimit,
+            remainingToday: dailyLimit === null ? null : Math.max(0, dailyLimit - updatedCount)
+        }
+    };
 }
 
-// FUNGSI BROADCAST SINYAL WEBSOCKET YANG AMAN
 function broadcastSignalToClients(signalResult) {
     if (!signalResult || signalResult.status !== 'TRIGGERED') return;
 
+    const clientsByTier = new Map();
     wss.clients.forEach((client) => {
-        try {
-            if (client && client.readyState === WebSocket.OPEN) {
-                const userTier = client.tier || 'free';
-                const routedSignal = routeSignalThroughTierPipeline(signalResult, userTier);
-
-                if (routedSignal && routedSignal.allowed) {
-                    client.send(JSON.stringify({
-                        type: 'DECENTRALIZED_SIGNAL_BROADCAST',
-                        signal: routedSignal
-                    }));
-                }
+        if (client && client.readyState === WebSocket.OPEN) {
+            const tierKey = normalizeTierKey(client.tier);
+            if (!clientsByTier.has(tierKey)) {
+                clientsByTier.set(tierKey, []);
             }
-        } catch (err) {
-            console.error('[WebSocket Broadcast Error]:', err.message);
+            clientsByTier.get(tierKey).push(client);
         }
     });
+
+    for (const [tierKey, tierClients] of clientsByTier.entries()) {
+        const routedSignal = routeSignalThroughTierPipeline(signalResult, tierKey, true);
+
+        if (routedSignal && routedSignal.allowed) {
+            const payload = JSON.stringify({
+                type: 'DECENTRALIZED_SIGNAL_BROADCAST',
+                signal: routedSignal
+            });
+
+            tierClients.forEach((client) => {
+                try {
+                    client.send(payload);
+                } catch (err) {
+                    console.error('[WebSocket Broadcast Error]:', err.message);
+                }
+            });
+        } else {
+            const statusPayload = JSON.stringify({
+                type: 'SYSTEM_STATUS',
+                message: routedSignal?.blockedReason || 'Batas sinyal harian tercapai.'
+            });
+
+            tierClients.forEach((client) => {
+                try {
+                    client.send(statusPayload);
+                } catch (err) {
+                    console.error('[WebSocket Status Error]:', err.message);
+                }
+            });
+        }
+    }
 }
 
-// WEBSOCKET SERVER DENGAN HEARTBEAT & SINKRONISASI PROTOCOL FRONTEND
 wss.on('connection', (ws) => {
     ws.tier = 'free';
     ws.isAlive = true;
@@ -814,8 +1091,7 @@ wss.on('connection', (ws) => {
                         message: `Jalur Soket HybriOX Aktif (Tier: ${ws.tier.toUpperCase()})`
                     }));
                 }
-            }
-            else if (msgType === 'SYNC_TIER') {
+            } else if (msgType === 'SYNC_TIER') {
                 if (ws.readyState === WebSocket.OPEN) {
                     ws.send(JSON.stringify({
                         type: 'SYSTEM_STATUS',
@@ -823,14 +1099,19 @@ wss.on('connection', (ws) => {
                         message: `Tier soket disinkronkan ke ${ws.tier.toUpperCase()}`
                     }));
                 }
-            }
-            else if (msgType === 'FORCE_TRIGGER_SCAN') {
+            } else if (msgType === 'FORCE_TRIGGER_SCAN') {
+                // Trigger manual tetap bisa dijalankan kapan saja sesuai permintaan user/pengembang
                 BackendState.isRunning = true;
-                let signal = await runInstitutionalEnginePipeline("XAUUSD", "15");
+                const signal = await runInstitutionalEnginePipeline("XAUUSD", "15");
                 if (signal && signal.status === 'TRIGGERED') {
-                    let routedSignal = routeSignalThroughTierPipeline(signal, ws.tier);
+                    const routedSignal = routeSignalThroughTierPipeline(signal, ws.tier, true);
                     if (routedSignal && routedSignal.allowed && ws.readyState === WebSocket.OPEN) {
                         ws.send(JSON.stringify({ type: 'DECENTRALIZED_SIGNAL_BROADCAST', signal: routedSignal }));
+                    } else if (ws.readyState === WebSocket.OPEN) {
+                        ws.send(JSON.stringify({
+                            type: 'SYSTEM_STATUS',
+                            message: routedSignal?.blockedReason || 'Sinyal dibatasi kuota harian tier.'
+                        }));
                     }
                 } else if (ws.readyState === WebSocket.OPEN) {
                     ws.send(JSON.stringify({
@@ -838,14 +1119,12 @@ wss.on('connection', (ws) => {
                         message: (signal && signal.reason) || 'Scan selesai: belum ada sinyal TRIGGERED.'
                     }));
                 }
-            } 
-            else if (msgType === 'EMERGENCY_STOP') {
+            } else if (msgType === 'EMERGENCY_STOP') {
                 BackendState.isRunning = false;
                 if (ws.readyState === WebSocket.OPEN) {
                     ws.send(JSON.stringify({ type: 'SYSTEM_STATUS', message: 'Emergency Stop aktif.' }));
                 }
-            } 
-            else {
+            } else {
                 if (ws.readyState === WebSocket.OPEN) {
                     ws.send(JSON.stringify({ status: 'ack', payload: parsed }));
                 }
@@ -870,43 +1149,41 @@ wss.on('close', () => {
     clearInterval(pingInterval);
 });
 
-// AUTONOMOUS SCHEDULER
-function isWeekend() {
-    const now = new Date();
-    const day = now.getDay();
-    return (day === 0 || day === 6);
-}
+// ============================================================================
+// 10. AUTONOMOUS SCHEDULER (INTERVAL 30 MENIT: MENIT :05 & :35, 05:30 - 23:00 WIB)
+// ============================================================================
+let lastAutonomousSlotKey = null;
 
-function isWithinSessionRange() {
-    const now = new Date();
-    const currentHour = now.getHours();
-    
-    for (let sessionName in BackendState.activeSessions) {
-        let sess = BackendState.activeSessions[sessionName];
-        if (sess.start < sess.end) {
-            if (currentHour >= sess.start && currentHour < sess.end) return true;
-        } else {
-            if (currentHour >= sess.start || currentHour < sess.end) return true;
-        }
-    }
-    return false;
-}
-
-const AUTONOMOUS_INTERVAL_MS = 225000; // 3.75 Menit
-
-setInterval(async () => {
+async function runAutonomousCycle() {
     if (!BackendState.isRunning) return;
-    if (isWeekend()) return;
-    if (!isWithinSessionRange()) return;
+
+    const windowCheck = isActiveMarketWindowWib();
+    if (!windowCheck.allowed) {
+        return;
+    }
+
+    const { weekday, hour, minute, labelWib } = windowCheck.wib;
+
+    // Interval otonom 30 menit: menit ke-05 dan ke-35 (jeda 2 menit setelah fetch-candles di :03 & :33)
+    if (minute !== 5 && minute !== 35) {
+        return;
+    }
+
+    const slotKey = `${weekday}-${hour}:${minute}`;
+    if (lastAutonomousSlotKey === slotKey) {
+        return;
+    }
+    lastAutonomousSlotKey = slotKey;
 
     try {
-        let inNewsBlackout = await isHighImpactNewsBlackout();
+        const inNewsBlackout = await isHighImpactNewsBlackout();
         if (inNewsBlackout) {
+            console.log(`[Autonomous M30 Slot ${labelWib}] Sinyal ditahan karena berita High-Impact USD.`);
             return;
         }
 
-        let targetSymbol = "XAUUSD";
-        let signalResult = await runInstitutionalEnginePipeline(targetSymbol, "15");
+        console.log(`[Autonomous M30 Slot ${labelWib}] Menjalankan analisis & pembuatan sinyal XAUUSD...`);
+        const signalResult = await runInstitutionalEnginePipeline("XAUUSD", "15");
 
         if (signalResult && signalResult.status === 'TRIGGERED') {
             broadcastSignalToClients(signalResult);
@@ -914,9 +1191,13 @@ setInterval(async () => {
     } catch (error) {
         console.error('[Autonomous Worker Error]:', error.message);
     }
-}, AUTONOMOUS_INTERVAL_MS);
+}
 
-// PENANGANAN ERROR GLOBAL PROSES
+setInterval(runAutonomousCycle, 15000);
+
+// ============================================================================
+// 11. PENANGANAN ERROR GLOBAL & SERVER LISTEN
+// ============================================================================
 process.on('unhandledRejection', (reason) => {
     console.error('Unhandled Rejection terdeteksi:', reason);
 });
@@ -925,8 +1206,7 @@ process.on('uncaughtException', (error) => {
     console.error('Uncaught Exception terdeteksi:', error);
 });
 
-// SERVER LISTEN
 const PORT = process.env.PORT || 3000;
 server.listen(PORT, () => {
-    console.log(`HybriOX Autonomous Backend aktif (Final Version) pada port ${PORT}`);
+    console.log(`HybriOX Autonomous Server (autoServer.js) aktif pada port ${PORT}`);
 });
