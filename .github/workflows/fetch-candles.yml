@@ -2,8 +2,8 @@ name: HybriOx-AI Data Pipeline
 
 on:
   schedule:
-    # Berjalan setiap 30 menit
-    - cron: '*/30 * * * *'
+    # Berjalan setiap 30 menit (menit ke-01 dan ke-31), hari Senin-Jumat (UTC)
+    - cron: '1,31 * * * 1-5'
   workflow_dispatch:
 
 jobs:
