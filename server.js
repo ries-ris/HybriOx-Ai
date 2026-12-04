@@ -1,10 +1,10 @@
 /**
- * HybriOX Professional-Grade Backend Proxy & Asset Management Server (Final Master Version)
+ * HybriOX Professional-Grade Backend Proxy & Asset Management Server (Final Master Version - Synced with HybriX HUD)
  * - Full Multi-Provider Support & High-Speed Racing Architecture (Twelve Data vs Finnhub vs Alpha Vantage)
  * - Strict Master Registry Whitelist (Authorized Instruments)
  * - WSM200InstitutionalStrategy (Top-Down M30 -> M15 -> M5 & Strict Net Profit Minimum $2.00 Validation)
  * - Autonomous Forex Factory News Guard (High-Impact USD Filter - 30 Min Window)
- * - Tier Distribution Pipeline & WebSocket Integration (Dengan Dukungan Developer Mode)
+ * - Tier Distribution Pipeline, Tier Limits Sync, AI Strategy Endpoint & WebSocket Integration
  * - ES Module Syntax (Compatible with package.json "type": "module")
  */
 
@@ -44,13 +44,20 @@ const MASTER_WHITELIST = [
     "EURUSD", "GBPJPY", "XAUUSD"
 ];
 
-// 2. RUNTIME CONFIGURATION FOR API KEYS & PROVIDERS
+// 2. RUNTIME CONFIGURATION FOR API KEYS, PROVIDERS & TIER LIMITS
 let runtimeConfig = {
     twelveApiKey: process.env.TWELVE_DATA_API_KEY || '',
     finnhubKey: process.env.FINNHUB_KEY || '',
     alphaVantageKey: process.env.ALPHA_VANTAGE_KEY || '',
     geminiApiKey: process.env.GEMINI_API_KEY || '',
-    tier: 'free'
+    tier: 'free',
+    selectedVipStrategy: '',
+    tierLimits: {
+        standardSignalLimit: '',
+        standardScanLimit: '',
+        premiumSignalLimit: '',
+        premiumScanLimit: ''
+    }
 };
 
 // State Otonom Backend
@@ -79,7 +86,13 @@ async function loadGlobalConfigFromFirebase() {
                 runtimeConfig.alphaVantageKey = data.alphaVantageKey !== undefined ? data.alphaVantageKey : (process.env.ALPHA_VANTAGE_KEY || '');
                 runtimeConfig.geminiApiKey = data.geminiApiKey !== undefined ? data.geminiApiKey : (process.env.GEMINI_API_KEY || '');
                 runtimeConfig.tier = data.tier || 'free';
-                console.log('[Server Startup] Global API Keys berhasil disinkronkan dari Firebase Firestore.');
+                if (data.selectedVipStrategy !== undefined) {
+                    runtimeConfig.selectedVipStrategy = data.selectedVipStrategy;
+                }
+                if (data.tierLimits && typeof data.tierLimits === 'object') {
+                    runtimeConfig.tierLimits = { ...runtimeConfig.tierLimits, ...data.tierLimits };
+                }
+                console.log('[Server Startup] Global API Keys & Tier Config berhasil disinkronkan dari Firebase Firestore.');
             }
         }
     } catch (error) {
@@ -449,13 +462,11 @@ function evaluateWSM200InstitutionalStrategy(candlesM30, candlesM15, candlesM5, 
         let rawDistanceUsd = Math.abs(targetPrice - entryPrice);
         let netDistanceUsd = rawDistanceUsd - totalCostDeduction;
 
-        // Validasi mutlak berdasarkan struktur SNR M15 riil
         if (netDistanceUsd >= targetNetMinimumUsd) {
             validTargets.push(targetPrice);
         }
     }
 
-    // STRICT RULE: Jika struktur SNR M15 tidak mencukupi target bersih, TOLAK sinyal.
     if (validTargets.length === 0) {
         return { 
             status: 'NO_SIGNAL', 
@@ -471,7 +482,8 @@ function evaluateWSM200InstitutionalStrategy(candlesM30, candlesM15, candlesM5, 
     return {
         signalId: 'WSM200_GOLD_STRICT_' + Date.now(),
         pair: pairSymbol,
-        timeframe: 'M30->M15(Strict TP)->M5(SL M5+ATR)',
+        timeframe: '15',
+        timeframeDetail: 'M30->M15(Strict TP)->M5(SL M5+ATR)',
         status: 'TRIGGERED',
         strategyName: 'WSM-200 Gold Strict Engine (No Fallback TP)',
         actionType: actionType,
@@ -491,6 +503,15 @@ function evaluateWSM200InstitutionalStrategy(candlesM30, candlesM15, candlesM5, 
 
 
 // REST API ENDPOINTS
+app.get('/api/health', (req, res) => {
+    return res.json({
+        status: 'online',
+        isRunning: BackendState.isRunning,
+        whitelist: MASTER_WHITELIST,
+        timestamp: Date.now()
+    });
+});
+
 app.get('/api/macro/latest', async (req, res) => {
     try {
         if (!db) return res.status(500).json({ success: false, message: 'Firestore belum diinisialisasi.' });
@@ -514,7 +535,21 @@ app.post('/api/verify-dev', (req, res) => {
 
 app.post('/api/developer/config', async (req, res) => {
     try {
-        const { twelveApiKey, finnhubKey, alphaVantageKey, geminiApiKey, tier } = req.body;
+        const {
+            password,
+            twelveApiKey, finnhubKey, alphaVantageKey, geminiApiKey, tier,
+            standardSignalLimit, standardScanLimit, premiumSignalLimit, premiumScanLimit,
+            selectedVipStrategy
+        } = req.body || {};
+
+        // Jika menyertakan password (dari tombol Simpan Global Override), validasi dengan DEV_PASSWORD
+        if (password !== undefined) {
+            const devPassword = process.env.DEV_PASSWORD;
+            if (!devPassword || String(password).trim() !== devPassword) {
+                return res.status(401).json({ success: false, message: 'Sandi pengembang tidak valid.' });
+            }
+        }
+
         let firestoreUpdate = { updatedAt: new Date().toISOString() };
 
         if (twelveApiKey !== undefined && twelveApiKey.trim() !== '') {
@@ -537,6 +572,31 @@ app.post('/api/developer/config', async (req, res) => {
             runtimeConfig.tier = tier;
             firestoreUpdate.tier = tier;
         }
+        if (selectedVipStrategy !== undefined) {
+            runtimeConfig.selectedVipStrategy = selectedVipStrategy;
+            firestoreUpdate.selectedVipStrategy = selectedVipStrategy;
+        }
+
+        let limitChanged = false;
+        if (standardSignalLimit !== undefined) {
+            runtimeConfig.tierLimits.standardSignalLimit = standardSignalLimit;
+            limitChanged = true;
+        }
+        if (standardScanLimit !== undefined) {
+            runtimeConfig.tierLimits.standardScanLimit = standardScanLimit;
+            limitChanged = true;
+        }
+        if (premiumSignalLimit !== undefined) {
+            runtimeConfig.tierLimits.premiumSignalLimit = premiumSignalLimit;
+            limitChanged = true;
+        }
+        if (premiumScanLimit !== undefined) {
+            runtimeConfig.tierLimits.premiumScanLimit = premiumScanLimit;
+            limitChanged = true;
+        }
+        if (limitChanged) {
+            firestoreUpdate.tierLimits = runtimeConfig.tierLimits;
+        }
 
         if (db) {
             await db.collection('settings').doc('global_config').set(firestoreUpdate, { merge: true });
@@ -545,6 +605,37 @@ app.post('/api/developer/config', async (req, res) => {
         return res.json({ success: true });
     } catch (error) {
         return res.status(500).json({ success: false, error: error.message });
+    }
+});
+
+// ENDPOINT AI GENERATED & STRATEGY BUILDER (SINKRON DENGAN FRONTEND)
+app.post('/api/ai/generate-strategy', async (req, res) => {
+    try {
+        const { prompt, customApiKey } = req.body || {};
+        if (!prompt || !String(prompt).trim()) {
+            return res.status(400).json({ success: false, message: 'Prompt konsultasi wajib diisi.' });
+        }
+
+        const apiKey = (customApiKey && String(customApiKey).trim()) || runtimeConfig.geminiApiKey || process.env.GEMINI_API_KEY;
+        if (!apiKey) {
+            return res.status(400).json({ success: false, message: 'Gemini API Key belum dikonfigurasi di server maupun pengaturan pribadi.' });
+        }
+
+        const aiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(apiKey)}`;
+        const aiRes = await axios.post(aiUrl, {
+            contents: [{
+                parts: [{
+                    text: `Anda adalah asisten perancang strategi trading teknikal untuk pair utama (XAUUSD, GBPJPY, EURUSD). Berikan analisis atau rancangan aturan strategi yang ringkas, terstruktur, dan jelas dalam bahasa Indonesia.
+
+Pertanyaan/permintaan pengguna: ${prompt}`
+                }]
+            }]
+        }, { timeout: 15000 });
+
+        const replyText = aiRes.data?.candidates?.[0]?.content?.parts?.[0]?.text || 'Konsep strategi berhasil disusun.';
+        return res.json({ success: true, reply: replyText, strategyCode: replyText });
+    } catch (error) {
+        return res.status(500).json({ success: false, message: error.message });
     }
 });
 
@@ -696,7 +787,7 @@ function broadcastSignalToClients(signalResult) {
     });
 }
 
-// WEBSOCKET SERVER DENGAN HEARTBEAT
+// WEBSOCKET SERVER DENGAN HEARTBEAT & SINKRONISASI PROTOCOL FRONTEND
 wss.on('connection', (ws) => {
     ws.tier = 'free';
     ws.isAlive = true;
@@ -708,21 +799,47 @@ wss.on('connection', (ws) => {
     ws.on('message', async (message) => {
         try {
             const parsed = JSON.parse(message);
+            const msgType = parsed.type || parsed.action || '';
 
             if (parsed.tier) {
-                ws.tier = parsed.tier.toLowerCase();
+                ws.tier = String(parsed.tier).toLowerCase();
             }
 
-            if (parsed.action === 'FORCE_TRIGGER_SCAN' || parsed.type === 'FORCE_TRIGGER_SCAN') {
+            if (msgType === 'INIT_DECENTRALIZED_CLIENT') {
+                if (ws.readyState === WebSocket.OPEN) {
+                    ws.send(JSON.stringify({
+                        type: 'SYSTEM_STATUS',
+                        tier: ws.tier,
+                        isRunning: BackendState.isRunning,
+                        message: `Jalur Soket HybriOX Aktif (Tier: ${ws.tier.toUpperCase()})`
+                    }));
+                }
+            }
+            else if (msgType === 'SYNC_TIER') {
+                if (ws.readyState === WebSocket.OPEN) {
+                    ws.send(JSON.stringify({
+                        type: 'SYSTEM_STATUS',
+                        tier: ws.tier,
+                        message: `Tier soket disinkronkan ke ${ws.tier.toUpperCase()}`
+                    }));
+                }
+            }
+            else if (msgType === 'FORCE_TRIGGER_SCAN') {
+                BackendState.isRunning = true;
                 let signal = await runInstitutionalEnginePipeline("XAUUSD", "15");
                 if (signal && signal.status === 'TRIGGERED') {
                     let routedSignal = routeSignalThroughTierPipeline(signal, ws.tier);
                     if (routedSignal && routedSignal.allowed && ws.readyState === WebSocket.OPEN) {
                         ws.send(JSON.stringify({ type: 'DECENTRALIZED_SIGNAL_BROADCAST', signal: routedSignal }));
                     }
+                } else if (ws.readyState === WebSocket.OPEN) {
+                    ws.send(JSON.stringify({
+                        type: 'SYSTEM_STATUS',
+                        message: (signal && signal.reason) || 'Scan selesai: belum ada sinyal TRIGGERED.'
+                    }));
                 }
             } 
-            else if (parsed.action === 'EMERGENCY_STOP' || parsed.type === 'EMERGENCY_STOP') {
+            else if (msgType === 'EMERGENCY_STOP') {
                 BackendState.isRunning = false;
                 if (ws.readyState === WebSocket.OPEN) {
                     ws.send(JSON.stringify({ type: 'SYSTEM_STATUS', message: 'Emergency Stop aktif.' }));
