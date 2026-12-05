@@ -133,8 +133,8 @@ function toEpochMs(rawTime) {
 // ============================================================================
 let runtimeConfig = {
     twelveApiKey: process.env.TWELVE_DATA_API_KEY || '',
-    finnhubKey: process.env.FINNHUB_KEY || '',
-    alphaVantageKey: process.env.ALPHA_VANTAGE_KEY || '',
+    finnhubKey: process.env.FINNHUB_API_KEY || '',
+    alphaVantageKey: process.env.ALPHA_VANTAGE_API_KEY || '',
     geminiApiKey: process.env.GEMINI_API_KEY || '',
     tier: 'free',
     selectedVipStrategy: '',
@@ -211,8 +211,8 @@ async function loadGlobalConfigFromFirebase() {
             if (docSnap.exists) {
                 const data = docSnap.data();
                 runtimeConfig.twelveApiKey = data.twelveApiKey !== undefined ? data.twelveApiKey : (process.env.TWELVE_DATA_API_KEY || '');
-                runtimeConfig.finnhubKey = data.finnhubKey !== undefined ? data.finnhubKey : (process.env.FINNHUB_KEY || '');
-                runtimeConfig.alphaVantageKey = data.alphaVantageKey !== undefined ? data.alphaVantageKey : (process.env.ALPHA_VANTAGE_KEY || '');
+                runtimeConfig.finnhubKey = data.finnhubKey !== undefined ? data.finnhubKey : (process.env.FINNHUB_API_KEY || '');
+                runtimeConfig.alphaVantageKey = data.alphaVantageKey !== undefined ? data.alphaVantageKey : (process.env.ALPHA_VANTAGE_API_KEY || '');
                 runtimeConfig.geminiApiKey = data.geminiApiKey !== undefined ? data.geminiApiKey : (process.env.GEMINI_API_KEY || '');
                 runtimeConfig.tier = data.tier || 'free';
                 if (data.selectedVipStrategy !== undefined) {
@@ -402,7 +402,7 @@ async function fetchCandlesWithRacing(pairSymbol, timeframeMinutes, maxRetries =
     };
 
     const taskFinnhub = async () => {
-        const apiKey = runtimeConfig.finnhubKey || process.env.FINNHUB_KEY;
+        const apiKey = runtimeConfig.finnhubKey || process.env.FINNHUB_API_KEY;
         if (!apiKey) throw new Error("Finnhub key kosong");
         const isFx = cleanSymbol.length === 6 || cleanSymbol.includes('XAU');
         const finnhubSym = cleanSymbol.includes('XAU') ? 'XAU_USD' : cleanSymbol;
@@ -424,7 +424,7 @@ async function fetchCandlesWithRacing(pairSymbol, timeframeMinutes, maxRetries =
     };
 
     const taskAlpha = async () => {
-        const apiKey = runtimeConfig.alphaVantageKey || process.env.ALPHA_VANTAGE_KEY;
+        const apiKey = runtimeConfig.alphaVantageKey || process.env.ALPHA_VANTAGE_API_KEY;
         if (!apiKey) throw new Error("Alpha Vantage key kosong");
         const isFx = cleanSymbol.length === 6 || cleanSymbol.includes('XAU');
         const base = cleanSymbol.slice(0, 3);
@@ -901,7 +901,7 @@ app.get('/api/proxy/candles', async (req, res) => {
             const response = await axios.get(targetUrl);
             return res.json(response.data);
         } else if (provider === 'finnhub') {
-            const apiKey = runtimeConfig.finnhubKey || process.env.FINNHUB_KEY || "c8888888888888888888";
+            const apiKey = runtimeConfig.finnhubKey || process.env.FINNHUB_API_KEY || "c8888888888888888888";
             const isFx = isForex === 'true';
             const targetUrl = isFx
                 ? `${PROVIDERS.finnhub.baseUrl}/forex/candle?symbol=OANDA:${finnhubSymbol || cleanSymbol}&resolution=${resolution || '15'}&from=${from}&to=${to}&token=${apiKey}`
@@ -909,7 +909,7 @@ app.get('/api/proxy/candles', async (req, res) => {
             const response = await axios.get(targetUrl);
             return res.json(response.data);
         } else if (provider === 'alphavantage') {
-            const apiKey = runtimeConfig.alphaVantageKey || process.env.ALPHA_VANTAGE_KEY || "demo";
+            const apiKey = runtimeConfig.alphaVantageKey || process.env.ALPHA_VANTAGE_API_KEY || "demo";
             const isFx = isForex === 'true';
             const daily = isDaily === 'true';
             const targetUrl = isFx
@@ -953,7 +953,7 @@ app.get('/api/v1/market', async (req, res) => {
             const response = await axios.get(url);
             responseData = response.data;
         } else if (provider === 'alphaVantage') {
-            const activeKey = runtimeConfig.alphaVantageKey || process.env.ALPHA_VANTAGE_KEY || "demo";
+            const activeKey = runtimeConfig.alphaVantageKey || process.env.ALPHA_VANTAGE_API_KEY || "demo";
             const isDaily = ['240', 'D', 'W', 'M'].includes(interval);
             const functionType = isDaily ? 'TIME_SERIES_DAILY' : 'TIME_SERIES_INTRADAY';
             const intervalParam = isDaily ? '' : `&interval=${interval}`;
